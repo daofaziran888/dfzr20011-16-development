@@ -10,6 +10,12 @@ export interface OfflineEntry {
   routeId?: number
   values: Record<string, string>
   createdAt: string
+  /** 随行采样包登记：包、交付凭据、任务确认、瓶号和客户端条目号。 */
+  packetId?: number
+  deliveryTicket?: string
+  confirmation?: string
+  bottle?: string
+  clientEntryId?: string
 }
 
 export interface SyncStatus {
@@ -94,6 +100,7 @@ function removeFromQueue(ids: string[]): void {
 export async function syncOfflineQueue(): Promise<{
   synced: number
   failed: number
+  duplicate?: number
   errors: string[]
 }> {
   const queue = getOfflineQueue()
@@ -105,6 +112,13 @@ export async function syncOfflineQueue(): Promise<{
   const batch = queue.map((entry) => ({
     _module: entry.module,
     _route_id: entry.routeId,
+    ...(entry.packetId ? {
+      _packet_id: entry.packetId,
+      _delivery_ticket: entry.deliveryTicket,
+      _confirmation: entry.confirmation,
+      _bottle: entry.bottle,
+      _client_entry_id: entry.clientEntryId,
+    } : {}),
     ...entry.values,
   }))
 
@@ -115,21 +129,39 @@ export async function syncOfflineQueue(): Promise<{
     })
     const result = await response.json()
 
-    if (result.synced > 0) {
-      const syncedIds = queue.slice(0, Math.min(result.synced, queue.length)).map((e) => e.id)
-      removeFromQueue(syncedIds)
+    // 按服务端逐条结果移除：成功与幂等的条目移除，失败的保留重试。
+    const resolutions: { index: number; status: string }[] = result.resolutions ?? []
+    let synced = 0
+    let duplicate = 0
+    let failed = 0
+    const resolvedIds: string[] = []
+    if (resolutions.length) {
+      for (const item of resolutions) {
+        resolvedIds.push(queue[item.index].id)
+        if (item.status === 'failed') failed += 1
+        else if (item.status === 'created') synced += 1
+        else if (item.status === 'rejected') failed += 1
+        else duplicate += 1
+      }
+    } else {
+      synced = result.synced || 0
+      duplicate = result.duplicate || 0
+      failed = result.failed || 0
+      queue.slice(0, Math.min(synced + duplicate, queue.length)).forEach((e) => resolvedIds.push(e.id))
     }
+    if (resolvedIds.length) removeFromQueue(resolvedIds)
 
     saveSyncStatus({
       lastSyncTime: new Date().toISOString(),
-      totalSynced: getSyncStatus().totalSynced + (result.synced || 0),
-      totalFailed: getSyncStatus().totalFailed + (result.failed || 0),
+      totalSynced: getSyncStatus().totalSynced + synced,
+      totalFailed: getSyncStatus().totalFailed + failed,
       lastError: result.errors?.length ? result.errors[0] : null,
     })
 
     return {
-      synced: result.synced || 0,
-      failed: result.failed || 0,
+      synced,
+      failed,
+      duplicate,
       errors: result.errors || [],
     }
   } catch (error) {

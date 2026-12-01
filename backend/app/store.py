@@ -21,6 +21,7 @@ class Store:
         if not str(self.path).startswith(":memory:"):
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self.active = ContextVar("workbench_transaction", default=None)
+        self.batch = ContextVar("workbench_multi_transaction", default=None)
         with closing(self.connect()) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
@@ -47,6 +48,17 @@ class Store:
 
     @contextmanager
     def edit(self, module):
+        """Edit one module; participates in an outer edit_many batch when present."""
+        batch = self.batch.get()
+        if batch is not None:
+            db, buffers = batch
+            records = buffers.setdefault(module, self.read(db, module))
+            token = self.active.set((db, module, records))
+            try:
+                yield db
+            finally:
+                self.active.reset(token)
+            return
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             records = self.read(db, module)
@@ -60,8 +72,53 @@ class Store:
             finally:
                 self.active.reset(token)
 
+    @contextmanager
+    def edit_many(self, modules):
+        """Open one write transaction across several modules, applied atomically."""
+        batch = self.batch.get()
+        if batch is not None:
+            yield
+            return
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            buffers = {module: self.read(db, module) for module in modules}
+            token = self.batch.set((db, buffers))
+            try:
+                yield
+                for module, records in buffers.items():
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(records, ensure_ascii=False), module),
+                    )
+            finally:
+                self.batch.reset(token)
+
+    def insert_ref(self, *args):
+        """Insert a cross reference into the current transaction, if any."""
+        db = self._active_db()
+        if db:
+            db.execute("INSERT OR IGNORE INTO cross_refs VALUES (?,?,?,?,?)", args)
+            return True
+        return False
+
+    def refs_exist(self, source_module, source_id, target_module, target_id, ref_type) -> bool:
+        db = self._active_db()
+        if db:
+            return bool(db.execute(
+                "SELECT 1 FROM cross_refs WHERE source_module=? AND source_id=? AND target_module=? AND target_id=? AND ref_type=?",
+                (source_module, source_id, target_module, target_id, ref_type),
+            ).fetchone())
+        with closing(self.connect()) as conn:
+            return bool(conn.execute(
+                "SELECT 1 FROM cross_refs WHERE source_module=? AND source_id=? AND target_module=? AND target_id=? AND ref_type=?",
+                (source_module, source_id, target_module, target_id, ref_type),
+            ).fetchone())
+
     def _active_db(self):
-        """获取当前事务的 db 连接，若无事务则自动创建。"""
+        """获取当前事务的 db 连接，若无事务则返回 None。"""
+        batch = self.batch.get()
+        if batch:
+            return batch[0]
         active = self.active.get()
         if active:
             return active[0]
@@ -75,13 +132,24 @@ class Store:
         return json.loads(row[0]) if row else []
 
     def module_names(self):
-        return sorted(SEED_ROWS)
+        return sorted(set(SEED_ROWS) | {name for name in self._stored_modules() if name})
+
+    def _stored_modules(self):
+        with closing(self.connect()) as db:
+            return [row[0] for row in db.execute("SELECT name FROM modules")]
 
     def rows(self, module):
         active = self.active.get()
+        batch = self.batch.get()
         if active:
             db, current, records = active
-            return records if module == current else self.read(db, module)
+            if module == current:
+                return records
+            if batch is not None and module in batch[1]:
+                return batch[1][module]
+            return self.read(db, module)
+        if batch is not None and module in batch[1]:
+            return batch[1][module]
         with closing(self.connect()) as db:
             return self.read(db, module)
 

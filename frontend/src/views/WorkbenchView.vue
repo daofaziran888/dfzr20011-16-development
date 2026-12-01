@@ -64,6 +64,15 @@
             >
               {{ action }}
             </button>
+            <button
+              v-if="meta.key === 'dispatch' && row['任务确认号']"
+              class="link"
+              type="button"
+              :data-testid="`recognize-${row.id}`"
+              @click="recognizeSampling(row)"
+            >
+              随行包核认
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -107,6 +116,7 @@ import {
   moduleMeta,
   runAction as applyAction,
 } from '@/api/backend-service'
+import { getSavedPackets, openPacketFile, recognizeSampling as submitRecognition } from '@/api/sampling'
 import type { EntryRow } from '@/data/types'
 import { enqueueOffline, isOnline, getOfflineQueue, syncOfflineQueue } from '@/utils/offline-queue'
 
@@ -182,6 +192,32 @@ async function submitCreate() {
     errorMessage.value = error instanceof Error ? error.message : '登记失败'
   } finally {
     creating.value = false
+  }
+}
+
+/** 任务派发核认：取对应随行包的交付凭据，按同一任务回网核认。 */
+async function recognizeSampling(row: EntryRow) {
+  errorMessage.value = ''
+  try {
+    if (!onlineStatus.value) {
+      // 断网时先把队列暂存，复网后再核认。
+      throw new Error('当前离线，复网后再按同一任务核认随行包')
+    }
+    // 用本机已下载的完整资料，保证核认所用确认信息与生成时一致。
+    const saved = getSavedPackets().find(
+      (item) => item.taskId === Number(row.id) && item.confirmation === String(row['任务确认号']),
+    )
+    if (!saved) throw new Error('找不到该任务的随行包交付凭据，请先在随行采样包页面生成并下载')
+    const manifest = await openPacketFile(saved.packetId, saved.exportId)
+    const result = await submitRecognition(Number(row.id), {
+      delivery_ticket: saved.ticket,
+      confirmation: manifest.source.confirmation,
+    })
+    if (!result.ok) throw new Error(result.message)
+    errorMessage.value = result.message
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '随行包核认失败'
   }
 }
 

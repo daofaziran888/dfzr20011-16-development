@@ -20,6 +20,11 @@ from app.services.warning import WarningService
 from app.services.vehicle import VehicleService
 from app.services.meeting import MeetingService
 from app.services.marker import MarkerService
+from app.services.sampling_packet import (
+    SamplingDeliveryService,
+    SamplingNoticeService,
+    SamplingPacketService,
+)
 
 SERVICES: dict[str, BaseModuleService] = {
     "patrol_route": PatrolRouteService(),
@@ -40,6 +45,9 @@ SERVICES: dict[str, BaseModuleService] = {
     "vehicle": VehicleService(),
     "meeting": MeetingService(),
     "marker": MarkerService(),
+    "sampling_packet": SamplingPacketService(),
+    "sampling_notice": SamplingNoticeService(),
+    "sampling_delivery": SamplingDeliveryService(),
 }
 
 
